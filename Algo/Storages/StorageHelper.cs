@@ -2,6 +2,8 @@ namespace StockSharp.Algo.Storages;
 
 using System.Diagnostics;
 
+using Ecng.Linq;
+
 using StockSharp.Algo.Candles;
 using StockSharp.Algo.Candles.Compression;
 
@@ -25,12 +27,12 @@ public static class StorageHelper
 			private bool _checkBounds;
 			private readonly Range<DateTime> _bounds;
 
-			public RangeEnumerator(IMarketDataStorage<TData> storage, DateTimeOffset from, DateTimeOffset to)
+			public RangeEnumerator(IMarketDataStorage<TData> storage, DateTime from, DateTime to)
 			{
 				_storage = storage;
-				_from = from.UtcDateTime;
-				_to = to.UtcDateTime;
-				_currDate = from.UtcDateTime.Date;
+				_from = from;
+				_to = to;
+				_currDate = from.Date;
 
 				_checkBounds = true; // проверяем нижнюю границу
 				_bounds = new Range<DateTime>(_from, _to);
@@ -78,7 +80,7 @@ public static class StorageHelper
 
 					do
 					{
-						var time = Current.ServerTime.UtcDateTime;
+						var time = Current.ServerTime;
 
 						if (_bounds.Contains(time))
 							return true;
@@ -109,7 +111,7 @@ public static class StorageHelper
 			object IEnumerator.Current => Current;
 		}
 
-		public RangeEnumerable(IMarketDataStorage<TData> storage, DateTimeOffset from, DateTimeOffset to)
+		public RangeEnumerable(IMarketDataStorage<TData> storage, DateTime from, DateTime to)
 			: base(() => new RangeEnumerator(storage, from, to))
 		{
 			if (storage == null)
@@ -120,18 +122,18 @@ public static class StorageHelper
 		}
 	}
 
-	internal static IEnumerable<Range<DateTimeOffset>> GetRanges<TMessage>(this IMarketDataStorage<TMessage> storage)
-		where TMessage : Message
+	/// <summary>
+	/// To create an iterative loader of market data for the time range.
+	/// </summary>
+	/// <typeparam name="TMessage">Data type.</typeparam>
+	/// <param name="storage">Market-data storage.</param>
+	/// <param name="from">The start time for data loading. If the value is not specified, data will be loaded from the starting time <see cref="GetFromDate"/>.</param>
+	/// <param name="to">The end time for data loading. If the value is not specified, data will be loaded up to the <see cref="GetToDate"/> date, inclusive.</param>
+	/// <returns>The iterative loader of market data.</returns>
+	public static IEnumerable<TMessage> Load<TMessage>(this IMarketDataStorage<TMessage> storage, DateTime? from = null, DateTime? to = null)
+		where TMessage : Message, IServerTimeMessage
 	{
-		if (storage == null)
-			throw new ArgumentNullException(nameof(storage));
-
-		var range = GetRange(storage, null, null);
-
-		if (range == null)
-			return [];
-
-		return storage.Dates.Select(d => d.ApplyUtc()).GetRanges(range.Min, range.Max);
+		return AsyncHelper.Run(() => LoadAsync(storage, from, to).ToArrayAsync2(default));
 	}
 
 	/// <summary>
@@ -141,15 +143,23 @@ public static class StorageHelper
 	/// <param name="storage">Market-data storage.</param>
 	/// <param name="from">The start time for data loading. If the value is not specified, data will be loaded from the starting time <see cref="GetFromDate"/>.</param>
 	/// <param name="to">The end time for data loading. If the value is not specified, data will be loaded up to the <see cref="GetToDate"/> date, inclusive.</param>
+	/// <param name="cancellationToken"><see cref="CancellationToken"/></param>
 	/// <returns>The iterative loader of market data.</returns>
-	public static IEnumerable<TMessage> Load<TMessage>(this IMarketDataStorage<TMessage> storage, DateTimeOffset? from = null, DateTimeOffset? to = null)
+	public static async IAsyncEnumerable<TMessage> LoadAsync<TMessage>(this IMarketDataStorage<TMessage> storage, DateTime? from = null, DateTime? to = null, [EnumeratorCancellation]CancellationToken cancellationToken = default)
 		where TMessage : Message, IServerTimeMessage
 	{
-		var range = GetRange(storage, from, to);
+		var range = await GetRangeAsync(storage, from, to, cancellationToken);
 
-		return range == null
-			? []
-			: new RangeEnumerable<TMessage>(storage, range.Min, range.Max);
+		if (range == null)
+			yield break;
+
+		var enumerable = new RangeEnumerable<TMessage>(storage, range.Min, range.Max);
+
+		foreach (var msg in enumerable)
+		{
+			cancellationToken.ThrowIfCancellationRequested();
+			yield return msg;
+		}
 	}
 
 	/// <summary>
@@ -159,18 +169,30 @@ public static class StorageHelper
 	/// <param name="from">The start time for data deleting. If the value is not specified, the data will be deleted starting from the date <see cref="GetFromDate"/>.</param>
 	/// <param name="to">The end time, up to which the data shall be deleted. If the value is not specified, data will be deleted up to the end date <see cref="GetToDate"/>, inclusive.</param>
 	/// <returns><see langword="true"/> if data was deleted, <see langword="false"/> data not exist for the specified period.</returns>
-	public static bool Delete(this IMarketDataStorage storage, DateTimeOffset? from = null, DateTimeOffset? to = null)
+	[Obsolete("Use DeleteAsync method instead.")]
+	public static bool Delete(this IMarketDataStorage storage, DateTime? from = null, DateTime? to = null)
+		=> AsyncHelper.Run(() => DeleteAsync(storage, from, to));
+
+	/// <summary>
+	/// To delete market data from the storage for the specified time period.
+	/// </summary>
+	/// <param name="storage">Market-data storage.</param>
+	/// <param name="from">The start time for data deleting. If the value is not specified, the data will be deleted starting from the date <see cref="GetFromDate"/>.</param>
+	/// <param name="to">The end time, up to which the data shall be deleted. If the value is not specified, data will be deleted up to the end date <see cref="GetToDate"/>, inclusive.</param>
+	/// <param name="cancellationToken"><see cref="CancellationToken"/></param>
+	/// <returns><see langword="true"/> if data was deleted, <see langword="false"/> data not exist for the specified period.</returns>
+	public static async ValueTask<bool> DeleteAsync(this IMarketDataStorage storage, DateTime? from = null, DateTime? to = null, CancellationToken cancellationToken = default)
 	{
 		if (storage == null)
 			throw new ArgumentNullException(nameof(storage));
 
-		var range = GetRange(storage, from, to);
+		var range = await GetRangeAsync(storage, from, to, cancellationToken);
 
 		if (range == null)
 			return false;
 
-		var min = range.Min.UtcDateTime;
-		var max = range.Max.UtcDateTime.EndOfDay();
+		var min = range.Min;
+		var max = range.Max.EndOfDay();
 
 		for (var time = min; time <= max; time = time.AddDays(1))
 		{
@@ -178,49 +200,49 @@ public static class StorageHelper
 
 			if (from == null && to == null)
 			{
-				storage.Delete(date);
+				await storage.DeleteAsync(date, cancellationToken);
 				continue;
 			}
-			else if (from == null && date < to.Value.UtcDateTime.Date)
+			else if (from == null && date < to.Value.Date)
 			{
-				storage.Delete(date);
+				await storage.DeleteAsync(date, cancellationToken);
 				continue;
 			}
-			else if (to == null && date > from.Value.UtcDateTime.Date)
+			else if (to == null && date > from.Value.Date)
 			{
-				storage.Delete(date);
+				await storage.DeleteAsync(date, cancellationToken);
 				continue;
 			}
 
 			if (time == min)
 			{
-				var metaInfo = storage.GetMetaInfo(date);
+				var metaInfo = await storage.GetMetaInfoAsync(date, cancellationToken);
 
 				if (metaInfo is null)
 					continue;
 
 				if (metaInfo.FirstTime >= time && max.Date != min.Date)
 				{
-					storage.Delete(date);
+					await storage.DeleteAsync(date, cancellationToken);
 				}
 				else
 				{
-					var data = storage.Load(date).ToList();
+					var data = (await storage.LoadAsync(date, cancellationToken).ToArrayAsync2(cancellationToken)).ToList();
 					data.RemoveWhere(d =>
 					{
 						var t = d.GetServerTime();
-						return t.UtcDateTime < min || t > range.Max;
+						return t < min || t > range.Max;
 					});
-					storage.Delete(data);
+					await storage.DeleteAsync(data, cancellationToken);
 				}
 			}
 			else if (date < max.Date)
-				storage.Delete(date);
+				await storage.DeleteAsync(date, cancellationToken);
 			else
 			{
-				var data = storage.Load(date).ToList();
+				var data = (await storage.LoadAsync(date, cancellationToken).ToArrayAsync2(cancellationToken)).ToList();
 				data.RemoveWhere(d => d.GetServerTime() > range.Max);
-				storage.Delete(data);
+				await storage.DeleteAsync(data, cancellationToken);
 			}
 		}
 
@@ -234,7 +256,19 @@ public static class StorageHelper
 	/// <param name="from">The initial date from which you need to get data.</param>
 	/// <param name="to">The final date by which you need to get data.</param>
 	/// <returns>Date range</returns>
-	public static Range<DateTimeOffset> GetRange(this IMarketDataStorage storage, DateTimeOffset? from, DateTimeOffset? to)
+	[Obsolete("Use GetRangeAsync method instead.")]
+	public static Range<DateTime> GetRange(this IMarketDataStorage storage, DateTime? from, DateTime? to)
+		=> AsyncHelper.Run(() => GetRangeAsync(storage, from, to, default));
+
+	/// <summary>
+	/// Get available date range for the specified storage.
+	/// </summary>
+	/// <param name="storage">Storage.</param>
+	/// <param name="from">The initial date from which you need to get data.</param>
+	/// <param name="to">The final date by which you need to get data.</param>
+	/// <param name="cancellationToken"><see cref="CancellationToken"/></param>
+	/// <returns>Date range</returns>
+	public static async ValueTask<Range<DateTime>> GetRangeAsync(this IMarketDataStorage storage, DateTime? from, DateTime? to, CancellationToken cancellationToken)
 	{
 		if (storage is null)
 			throw new ArgumentNullException(nameof(storage));
@@ -244,7 +278,7 @@ public static class StorageHelper
 			return null;
 		}
 
-		var dates = storage.Dates.ToArray();
+		var dates = (await storage.GetDatesAsync(cancellationToken)).ToArray();
 
 		if (dates.IsEmpty())
 			return null;
@@ -255,8 +289,8 @@ public static class StorageHelper
 		if (from > last.EndOfDay() || to < first)
 			return null;
 
-		var firstInfo = storage.GetMetaInfo(first);
-		var lastInfo = first == last ? firstInfo : storage.GetMetaInfo(last);
+		var firstInfo = await storage.GetMetaInfoAsync(first, cancellationToken);
+		var lastInfo = first == last ? firstInfo : await storage.GetMetaInfoAsync(last, cancellationToken);
 
 		if (firstInfo is null)
 		{
@@ -278,7 +312,7 @@ public static class StorageHelper
 			return null;
 
 		var timePrecision = storage.Serializer.TimePrecision;
-		return new Range<DateTimeOffset>(first, last).Intersect(new Range<DateTimeOffset>((from ?? first).StorageTruncate(timePrecision), (to ?? last).StorageTruncate(timePrecision)));
+		return new Range<DateTime>(first, last).Intersect(new Range<DateTime>((from ?? first).StorageTruncate(timePrecision), (to ?? last).StorageTruncate(timePrecision)));
 	}
 
 	/// <summary>
@@ -288,7 +322,7 @@ public static class StorageHelper
 	/// <returns>The start date. If the value is not initialized, the storage is empty.</returns>
 	public static DateTime? GetFromDate(this IMarketDataStorage storage)
 	{
-		return storage.Dates.FirstOr();
+		return storage.GetDates().FirstOr();
 	}
 
 	/// <summary>
@@ -298,7 +332,7 @@ public static class StorageHelper
 	/// <returns>The end date. If the value is not initialized, the storage is empty.</returns>
 	public static DateTime? GetToDate(this IMarketDataStorage storage)
 	{
-		return storage.Dates.LastOr();
+		return storage.GetDates().LastOr();
 	}
 
 	/// <summary>
@@ -310,7 +344,7 @@ public static class StorageHelper
 	/// <returns>All available data within the range.</returns>
 	public static IEnumerable<DateTime> GetDates(this IMarketDataStorage storage, DateTime? from, DateTime? to)
 	{
-		var dates = storage.Dates;
+		var dates = storage.GetDates();
 
 		if (from != null)
 			dates = dates.Where(d => d >= from.Value);
@@ -321,14 +355,14 @@ public static class StorageHelper
 		return dates;
 	}
 
-	internal static DateTimeOffset StorageTruncate(this DateTimeOffset time, TimeSpan precision)
+	internal static DateTime StorageTruncate(this DateTime time, TimeSpan precision)
 	{
 		var ticks = precision.Ticks;
 
 		return ticks == 1 ? time : time.Truncate(ticks);
 	}
 
-	internal static DateTimeOffset StorageBinaryOldTruncate(this DateTimeOffset time)
+	internal static DateTime StorageBinaryOldTruncate(this DateTime time)
 	{
 		return time.StorageTruncate(TimeSpan.FromMilliseconds(1));
 	}
@@ -348,9 +382,10 @@ public static class StorageHelper
 	/// </summary>
 	/// <param name="securityStorage">Securities meta info storage.</param>
 	/// <param name="securityId">Identifier.</param>
-	public static void DeleteById(this ISecurityStorage securityStorage, string securityId)
+	/// <param name="cancellationToken"><see cref="CancellationToken"/></param>
+	public static ValueTask DeleteByIdAsync(this ISecurityStorage securityStorage, string securityId, CancellationToken cancellationToken)
 	{
-		securityStorage.DeleteById(securityId.ToSecurityId());
+		return securityStorage.DeleteByIdAsync(securityId.ToSecurityId(), cancellationToken);
 	}
 
 	/// <summary>
@@ -358,7 +393,8 @@ public static class StorageHelper
 	/// </summary>
 	/// <param name="securityStorage">Securities meta info storage.</param>
 	/// <param name="securityId">Identifier.</param>
-	public static void DeleteById(this ISecurityStorage securityStorage, SecurityId securityId)
+	/// <param name="cancellationToken"><see cref="CancellationToken"/></param>
+	public static ValueTask DeleteByIdAsync(this ISecurityStorage securityStorage, SecurityId securityId, CancellationToken cancellationToken)
 	{
 		if (securityStorage == null)
 			throw new ArgumentNullException(nameof(securityStorage));
@@ -366,7 +402,7 @@ public static class StorageHelper
 		if (securityId == default)
 			throw new ArgumentNullException(nameof(securityId));
 
-		securityStorage.DeleteBy(new SecurityLookupMessage { SecurityId = securityId });
+		return securityStorage.DeleteByAsync(new SecurityLookupMessage { SecurityId = securityId }, cancellationToken);
 	}
 
 	private class CandleMessageBuildableStorage : IMarketDataStorage<CandleMessage>
@@ -411,7 +447,20 @@ public static class StorageHelper
 		private IEnumerable<IMarketDataStorage<CandleMessage>> GetStorages()
 			=> new[] { _original }.Concat(GetSmallerTimeFrames().Select(_getStorage));
 
-		IEnumerable<DateTime> IMarketDataStorage.Dates => GetStorages().SelectMany(s => s.Dates).OrderBy().Distinct();
+		async ValueTask<IEnumerable<DateTime>> IMarketDataStorage.GetDatesAsync(CancellationToken cancellationToken)
+		{
+			var dates = new HashSet<DateTime>();
+
+			foreach (var storage in GetStorages())
+			{
+				var storageDates = await storage.GetDatesAsync(cancellationToken);
+
+				foreach (var date in storageDates)
+					dates.Add(date);
+			}
+
+			return dates.OrderBy();
+		}
 
 		private readonly DataType _dataType;
 		DataType IMarketDataStorage.DataType => _dataType;
@@ -426,19 +475,19 @@ public static class StorageHelper
 			set => _original.AppendOnlyNew = value;
 		}
 
-		int IMarketDataStorage.Save(IEnumerable<Message> data) => Save(data.Cast<CandleMessage>());
+		ValueTask<int> IMarketDataStorage.SaveAsync(IEnumerable<Message> data, CancellationToken cancellationToken) => ((IMarketDataStorage<CandleMessage>)this).SaveAsync(data.Cast<CandleMessage>(), cancellationToken);
 
-		void IMarketDataStorage.Delete(IEnumerable<Message> data) => Delete(data.Cast<CandleMessage>());
+		ValueTask IMarketDataStorage.DeleteAsync(IEnumerable<Message> data, CancellationToken cancellationToken) => ((IMarketDataStorage<CandleMessage>)this).DeleteAsync(data.Cast<CandleMessage>(), cancellationToken);
 
-		void IMarketDataStorage.Delete(DateTime date) => _original.Delete(date);
+		ValueTask IMarketDataStorage.DeleteAsync(DateTime date, CancellationToken cancellationToken) => _original.DeleteAsync(date, cancellationToken);
 
-		IEnumerable<Message> IMarketDataStorage.Load(DateTime date) => Load(date);
+		IAsyncEnumerable<Message> IMarketDataStorage.LoadAsync(DateTime date, CancellationToken cancellationToken) => ((IMarketDataStorage<CandleMessage>)this).LoadAsync(date, cancellationToken);
 
-		IMarketDataMetaInfo IMarketDataStorage.GetMetaInfo(DateTime date)
+		async ValueTask<IMarketDataMetaInfo> IMarketDataStorage.GetMetaInfoAsync(DateTime date, CancellationToken cancellationToken)
 		{
 			foreach (var storage in GetStorages())
 			{
-				var info = storage.GetMetaInfo(date);
+				var info = await storage.GetMetaInfoAsync(date, cancellationToken);
 
 				if (info != null)
 					return new BuildableCandleInfo(info, _timeFrame);
@@ -449,21 +498,34 @@ public static class StorageHelper
 
 		IMarketDataSerializer IMarketDataStorage.Serializer => ((IMarketDataStorage<CandleMessage>)this).Serializer;
 
-		private DateTimeOffset _nextCandleMinTime;
+		private DateTime _nextCandleMinTime;
 
-		public IEnumerable<CandleMessage> Load(DateTime date)
+		public async IAsyncEnumerable<CandleMessage> LoadAsync(DateTime date, [EnumeratorCancellation]CancellationToken cancellationToken)
 		{
 			if (date <= _prevDate)
 			{
 				_compressors.Values.ForEach(c => c.Reset());
-				_nextCandleMinTime = DateTimeOffset.MinValue;
+				_nextCandleMinTime = DateTime.MinValue;
 			}
 
 			_prevDate = date;
 
-			var enumerators = GetStorages().Where(s => s.Dates.Contains(date)).Select(s =>
+			var storagesWithData = new List<(IMarketDataStorage<CandleMessage> storage, IEnumerable<CandleMessage> data)>();
+
+			foreach (var s in GetStorages())
 			{
-				var data = s.Load(date);
+				var dates = await s.GetDatesAsync(cancellationToken);
+
+				if (dates.Contains(date))
+				{
+					var data = await s.LoadAsync(date, cancellationToken).ToArrayAsync2(cancellationToken);
+					storagesWithData.Add((s, data));
+				}
+			}
+
+			var enumerators = storagesWithData.Select(pair =>
+			{
+				var (s, data) = pair;
 
 				if (s == _original)
 					return data;
@@ -531,9 +593,9 @@ public static class StorageHelper
 
 		IMarketDataSerializer<CandleMessage> IMarketDataStorage<CandleMessage>.Serializer => _original.Serializer;
 
-		public int Save(IEnumerable<CandleMessage> data) => _original.Save(data);
+		public ValueTask<int> SaveAsync(IEnumerable<CandleMessage> data, CancellationToken cancellationToken) => _original.SaveAsync(data, cancellationToken);
 
-		public void Delete(IEnumerable<CandleMessage> data) => _original.Delete(data);
+		public ValueTask DeleteAsync(IEnumerable<CandleMessage> data, CancellationToken cancellationToken) => _original.DeleteAsync(data, cancellationToken);
 
 		private class BuildableCandleInfo(IMarketDataMetaInfo info, TimeSpan tf) : IMarketDataMetaInfo
 		{
@@ -550,13 +612,13 @@ public static class StorageHelper
 
 			public DateTime FirstTime
 			{
-				get => tf.GetCandleBounds(_info.FirstTime).Min.UtcDateTime;
+				get => tf.GetCandleBounds(_info.FirstTime).Min;
 				set => throw new NotSupportedException();
 			}
 
 			public DateTime LastTime
 			{
-				get => tf.GetCandleBounds(_info.LastTime).Max.UtcDateTime;
+				get => tf.GetCandleBounds(_info.LastTime).Max;
 				set => throw new NotSupportedException();
 			}
 
@@ -693,7 +755,7 @@ public static class StorageHelper
 	/// <param name="subscription">Market-data message (uses as a subscribe/unsubscribe in outgoing case, confirmation event in incoming case).</param>
 	/// <param name="newOutMessage">New message event.</param>
 	/// <returns>Last date.</returns>
-	public static (DateTimeOffset lastDate, long? left)? LoadMessages(this StorageCoreSettings settings, CandleBuilderProvider candleBuilderProvider, MarketDataMessage subscription, Action<Message> newOutMessage)
+	public static (DateTime lastDate, long? left)? LoadMessages(this StorageCoreSettings settings, CandleBuilderProvider candleBuilderProvider, MarketDataMessage subscription, Action<Message> newOutMessage)
 	{
 		if (settings is null)
 			throw new ArgumentNullException(nameof(settings));
@@ -707,7 +769,7 @@ public static class StorageHelper
 		if (newOutMessage is null)
 			throw new ArgumentNullException(nameof(newOutMessage));
 
-		(DateTimeOffset lastTime, long? left)? retVal = default;
+		(DateTime lastTime, long? left)? retVal = default;
 
 		if (subscription.From == null)
 			return retVal;
@@ -850,7 +912,7 @@ public static class StorageHelper
 		}
 		else if (subscription.DataType2.IsCandles)
 		{
-			(DateTimeOffset lastDate, long? left)? TryBuildCandles(MarketDataMessage subscription)
+			(DateTime lastDate, long? left)? TryBuildCandles(MarketDataMessage subscription)
 			{
 				if (subscription.Count <= 0)
 					return null;
@@ -1007,7 +1069,7 @@ public static class StorageHelper
 		return retVal;
 	}
 
-	private static Tuple<DateTimeOffset, DateTimeOffset> GetRange(IMarketDataStorage storage, ISubscriptionMessage subscription)
+	private static Tuple<DateTime, DateTime> GetRange(IMarketDataStorage storage, ISubscriptionMessage subscription)
 	{
 		if (storage is null)
 			throw new ArgumentNullException(nameof(storage));
@@ -1015,17 +1077,17 @@ public static class StorageHelper
 		if (subscription is null)
 			throw new ArgumentNullException(nameof(subscription));
 
-		if (subscription.From is not DateTimeOffset from)
+		if (subscription.From is not DateTime from)
 			return null;
 
-		var last = storage.Dates.LastOr();
+		var last = storage.GetDates().LastOr();
 
 		if (last == null)
 			return null;
 
 		var to = subscription.To ?? last.Value.EndOfDay();
 
-		var first = storage.Dates.First();
+		var first = storage.GetDates().First();
 
 		if (from < first)
 			from = first;
@@ -1036,7 +1098,7 @@ public static class StorageHelper
 		return Tuple.Create(from, to);
 	}
 
-	private static (DateTimeOffset lastTime, long? left)? LoadMessages<TMessage>(IMarketDataStorage<TMessage> storage, ISubscriptionMessage subscription, Action sendReply, Action<Message> newOutMessage, Func<TMessage, bool> filter = null)
+	private static (DateTime lastTime, long? left)? LoadMessages<TMessage>(IMarketDataStorage<TMessage> storage, ISubscriptionMessage subscription, Action sendReply, Action<Message> newOutMessage, Func<TMessage, bool> filter = null)
 		where TMessage : Message, ISubscriptionIdMessage, IServerTimeMessage
 	{
 		var range = GetRange(storage, subscription);
@@ -1052,7 +1114,7 @@ public static class StorageHelper
 		return LoadMessages(messages, subscription.Count, subscription.TransactionId, sendReply, newOutMessage, filter);
 	}
 
-	private static (DateTimeOffset lastTime, long? left)? LoadMessages<TMessage>(IEnumerable<TMessage> messages, long? count, long transactionId, Action sendReply, Action<Message> newOutMessage, Func<TMessage, bool> filter = null)
+	private static (DateTime lastTime, long? left)? LoadMessages<TMessage>(IEnumerable<TMessage> messages, long? count, long transactionId, Action sendReply, Action<Message> newOutMessage, Func<TMessage, bool> filter = null)
 		where TMessage : Message, ISubscriptionIdMessage, IServerTimeMessage
 	{
 		if (messages == null)
@@ -1075,7 +1137,7 @@ public static class StorageHelper
 
 		var left = count ?? long.MaxValue;
 
-		DateTimeOffset? lastTime = null;
+		DateTime? lastTime = null;
 
 		foreach (var message in messages)
 		{
@@ -1336,5 +1398,285 @@ public static class StorageHelper
 	{
 		ArgumentNullException.ThrowIfNull(registry);
 		return registry.GetCandleMessageStorage(securityId, DataType.Create(candleMessageType, arg), drive, format);
+	}
+
+	/// <summary>
+	/// Synchronous wrapper for <see cref="ISecurityStorage.SaveAsync(Security, bool, CancellationToken)"/>.
+	/// </summary>
+	/// <param name="storage">Security storage.</param>
+	/// <param name="security">Security.</param>
+	/// <param name="forced">Forced update.</param>
+	/// <remarks>Calls async method via <see cref="AsyncHelper.Run{T}(System.Func{System.Threading.Tasks.ValueTask{T}})"/> for backward compatibility.</remarks>
+	public static void Save(this ISecurityStorage storage, Security security, bool forced)
+	{
+		if (storage is null)
+			throw new ArgumentNullException(nameof(storage));
+
+		AsyncHelper.Run(() => storage.SaveAsync(security, forced, default));
+	}
+
+	/// <summary>
+	/// Synchronous wrapper for <see cref="ISecurityStorage.DeleteAsync(Security, CancellationToken)"/>.
+	/// </summary>
+	/// <param name="storage">Security storage.</param>
+	/// <param name="security">Security.</param>
+	/// <remarks>Calls async method via <see cref="AsyncHelper.Run{T}(System.Func{System.Threading.Tasks.ValueTask{T}})"/> for backward compatibility.</remarks>
+	//[Obsolete("Use DeleteAsync method instead.")]
+	public static void Delete(this ISecurityStorage storage, Security security)
+	{
+		if (storage is null)
+			throw new ArgumentNullException(nameof(storage));
+
+		AsyncHelper.Run(() => storage.DeleteAsync(security, default));
+	}
+
+	/// <summary>
+	/// Synchronous wrapper for <see cref="ISecurityStorage.DeleteRangeAsync(System.Collections.Generic.IEnumerable{Security}, CancellationToken)"/>.
+	/// </summary>
+	/// <param name="storage">Security storage.</param>
+	/// <param name="securities">Securities.</param>
+	/// <remarks>Calls async method via <see cref="AsyncHelper.Run{T}(System.Func{System.Threading.Tasks.ValueTask{T}})"/> for backward compatibility.</remarks>
+	[Obsolete("Use DeleteRangeAsync method instead.")]
+	public static void DeleteRange(this ISecurityStorage storage, IEnumerable<Security> securities)
+	{
+		if (storage is null)
+			throw new ArgumentNullException(nameof(storage));
+
+		AsyncHelper.Run(() => storage.DeleteRangeAsync(securities, default));
+	}
+
+	/// <summary>
+	/// Synchronous wrapper for <see cref="ISecurityStorage.DeleteByAsync(SecurityLookupMessage, CancellationToken)"/>.
+	/// </summary>
+	/// <param name="storage">Security storage.</param>
+	/// <param name="criteria">The criterion.</param>
+	/// <remarks>Calls async method via <see cref="AsyncHelper.Run{T}(System.Func{System.Threading.Tasks.ValueTask{T}})"/> for backward compatibility.</remarks>
+	[Obsolete("Use DeleteByAsync method instead.")]
+	public static void DeleteBy(this ISecurityStorage storage, SecurityLookupMessage criteria)
+	{
+		if (storage is null)
+			throw new ArgumentNullException(nameof(storage));
+
+		AsyncHelper.Run(() => storage.DeleteByAsync(criteria, default));
+	}
+
+	/// <summary>
+	/// Synchronous wrapper for <see cref="IMarketDataStorageDrive.GetDatesAsync(CancellationToken)"/>.
+	/// </summary>
+	/// <param name="drive">Market data storage drive.</param>
+	/// <returns>Available dates.</returns>
+	/// <remarks>Calls async method via <see cref="AsyncHelper.Run{T}(System.Func{System.Threading.Tasks.ValueTask{T}})"/> for backward compatibility.</remarks>
+	public static IEnumerable<DateTime> GetDates(this IMarketDataStorageDrive drive)
+	{
+		if (drive is null)
+			throw new ArgumentNullException(nameof(drive));
+
+		return AsyncHelper.Run(() => drive.GetDatesAsync(default));
+	}
+
+	/// <summary>
+	/// Synchronous wrapper for <see cref="IMarketDataStorageDrive.ClearDatesCacheAsync(CancellationToken)"/>.
+	/// </summary>
+	/// <param name="drive">Market data storage drive.</param>
+	/// <remarks>Calls async method via <see cref="AsyncHelper.Run{T}(System.Func{System.Threading.Tasks.ValueTask{T}})"/> for backward compatibility.</remarks>
+	[Obsolete("Use ClearDatesCacheAsync method instead.")]
+	public static void ClearDatesCache(this IMarketDataStorageDrive drive)
+	{
+		if (drive is null)
+			throw new ArgumentNullException(nameof(drive));
+
+		AsyncHelper.Run(() => drive.ClearDatesCacheAsync(default));
+	}
+
+	/// <summary>
+	/// Synchronous wrapper for <see cref="IMarketDataStorageDrive.DeleteAsync(DateTime, CancellationToken)"/>.
+	/// </summary>
+	/// <param name="drive">Market data storage drive.</param>
+	/// <param name="date">Date, for which all data shall be deleted.</param>
+	/// <remarks>Calls async method via <see cref="AsyncHelper.Run{T}(System.Func{System.Threading.Tasks.ValueTask{T}})"/> for backward compatibility.</remarks>
+	[Obsolete("Use DeleteAsync method instead.")]
+	public static void Delete(this IMarketDataStorageDrive drive, DateTime date)
+	{
+		if (drive is null)
+			throw new ArgumentNullException(nameof(drive));
+
+		AsyncHelper.Run(() => drive.DeleteAsync(date, default));
+	}
+
+	/// <summary>
+	/// Synchronous wrapper for <see cref="IMarketDataStorageDrive.SaveStreamAsync(DateTime, Stream, CancellationToken)"/>.
+	/// </summary>
+	/// <param name="drive">Market data storage drive.</param>
+	/// <param name="date">The date, for which data shall be saved.</param>
+	/// <param name="stream">Data in the format of StockSharp storage.</param>
+	/// <remarks>Calls async method via <see cref="AsyncHelper.Run{T}(System.Func{System.Threading.Tasks.ValueTask{T}})"/> for backward compatibility.</remarks>
+	[Obsolete("Use SaveStreamAsync method instead.")]
+	public static void SaveStream(this IMarketDataStorageDrive drive, DateTime date, Stream stream)
+	{
+		if (drive is null)
+			throw new ArgumentNullException(nameof(drive));
+
+		AsyncHelper.Run(() => drive.SaveStreamAsync(date, stream, default));
+	}
+
+	/// <summary>
+	/// Synchronous wrapper for <see cref="IMarketDataStorageDrive.LoadStreamAsync(DateTime, bool, CancellationToken)"/>.
+	/// </summary>
+	/// <param name="drive">Market data storage drive.</param>
+	/// <param name="date">Date, for which data shall be loaded.</param>
+	/// <param name="readOnly">Get stream in read mode only.</param>
+	/// <returns>Data in the format of StockSharp storage. If no data exists, <see cref="Stream.Null"/> will be returned.</returns>
+	/// <remarks>Calls async method via <see cref="AsyncHelper.Run{T}(System.Func{System.Threading.Tasks.ValueTask{T}})"/> for backward compatibility.</remarks>
+	[Obsolete("Use LoadStreamAsync method instead.")]
+	public static Stream LoadStream(this IMarketDataStorageDrive drive, DateTime date, bool readOnly = false)
+	{
+		if (drive is null)
+			throw new ArgumentNullException(nameof(drive));
+
+		return AsyncHelper.Run(() => drive.LoadStreamAsync(date, readOnly, default));
+	}
+
+	/// <summary>
+	/// Synchronous wrapper for <see cref="IMarketDataStorage.GetDatesAsync(CancellationToken)"/>.
+	/// </summary>
+	/// <param name="storage">Market data storage.</param>
+	/// <returns>Available dates.</returns>
+	/// <remarks>Calls async method via <see cref="AsyncHelper.Run{T}(System.Func{System.Threading.Tasks.ValueTask{T}})"/> for backward compatibility.</remarks>
+	public static IEnumerable<DateTime> GetDates(this IMarketDataStorage storage)
+	{
+		if (storage is null)
+			throw new ArgumentNullException(nameof(storage));
+
+		return AsyncHelper.Run(() => storage.GetDatesAsync(default));
+	}
+
+	/// <summary>
+	/// Synchronous wrapper for <see cref="IMarketDataStorage.SaveAsync(IEnumerable{Message}, CancellationToken)"/>.
+	/// </summary>
+	/// <param name="storage">Market data storage.</param>
+	/// <param name="data">Market data.</param>
+	/// <returns>Count of saved data.</returns>
+	/// <remarks>Calls async method via <see cref="AsyncHelper.Run{T}(System.Func{System.Threading.Tasks.ValueTask{T}})"/> for backward compatibility.</remarks>
+	[Obsolete("Use SaveAsync method instead.")]
+	public static int Save(this IMarketDataStorage storage, IEnumerable<Message> data)
+	{
+		if (storage is null)
+			throw new ArgumentNullException(nameof(storage));
+
+		return AsyncHelper.Run(() => storage.SaveAsync(data, default));
+	}
+
+	/// <summary>
+	/// Synchronous wrapper for <see cref="IMarketDataStorage.DeleteAsync(IEnumerable{Message}, CancellationToken)"/>.
+	/// </summary>
+	/// <param name="storage">Market data storage.</param>
+	/// <param name="data">Market data to be deleted.</param>
+	/// <remarks>Calls async method via <see cref="AsyncHelper.Run{T}(System.Func{System.Threading.Tasks.ValueTask{T}})"/> for backward compatibility.</remarks>
+	[Obsolete("Use DeleteAsync method instead.")]
+	public static void Delete(this IMarketDataStorage storage, IEnumerable<Message> data)
+	{
+		if (storage is null)
+			throw new ArgumentNullException(nameof(storage));
+
+		AsyncHelper.Run(() => storage.DeleteAsync(data, default));
+	}
+
+	/// <summary>
+	/// Synchronous wrapper for <see cref="IMarketDataStorage.DeleteAsync(DateTime, CancellationToken)"/>.
+	/// </summary>
+	/// <param name="storage">Market data storage.</param>
+	/// <param name="date">Date, for which all data shall be deleted.</param>
+	/// <remarks>Calls async method via <see cref="AsyncHelper.Run{T}(System.Func{System.Threading.Tasks.ValueTask{T}})"/> for backward compatibility.</remarks>
+	[Obsolete("Use DeleteAsync method instead.")]
+	public static void Delete(this IMarketDataStorage storage, DateTime date)
+	{
+		if (storage is null)
+			throw new ArgumentNullException(nameof(storage));
+
+		AsyncHelper.Run(() => storage.DeleteAsync(date, default));
+	}
+
+	/// <summary>
+	/// Synchronous wrapper for <see cref="IMarketDataStorage.LoadAsync(DateTime, CancellationToken)"/>.
+	/// </summary>
+	/// <param name="storage">Market data storage.</param>
+	/// <param name="date">Date, for which data shall be loaded.</param>
+	/// <returns>Data. If there is no data, the empty set will be returned.</returns>
+	/// <remarks>Calls async method via <see cref="AsyncHelper.Run{T}(System.Func{System.Threading.Tasks.ValueTask{T}})"/> for backward compatibility.</remarks>
+	[Obsolete("Use LoadAsync method instead.")]
+	public static IEnumerable<Message> Load(this IMarketDataStorage storage, DateTime date)
+	{
+		if (storage is null)
+			throw new ArgumentNullException(nameof(storage));
+
+		return AsyncHelper.Run(() => storage.LoadAsync(date, default).ToArrayAsync2(default));
+	}
+
+	/// <summary>
+	/// Synchronous wrapper for <see cref="IMarketDataStorage.GetMetaInfoAsync(DateTime, CancellationToken)"/>.
+	/// </summary>
+	/// <param name="storage">Market data storage.</param>
+	/// <param name="date">Date, for which meta-information on data shall be received.</param>
+	/// <returns>Meta-information on data. If there is no such date in history, <see langword="null" /> will be returned.</returns>
+	/// <remarks>Calls async method via <see cref="AsyncHelper.Run{T}(System.Func{System.Threading.Tasks.ValueTask{T}})"/> for backward compatibility.</remarks>
+	[Obsolete("Use GetMetaInfoAsync method instead.")]
+	public static IMarketDataMetaInfo GetMetaInfo(this IMarketDataStorage storage, DateTime date)
+	{
+		if (storage is null)
+			throw new ArgumentNullException(nameof(storage));
+
+		return AsyncHelper.Run(() => storage.GetMetaInfoAsync(date, default));
+	}
+
+	/// <summary>
+	/// Synchronous wrapper for <see cref="IMarketDataStorage{TMessage}.SaveAsync(IEnumerable{TMessage}, CancellationToken)"/>.
+	/// </summary>
+	/// <typeparam name="TMessage">Market data type.</typeparam>
+	/// <param name="storage">Market data storage.</param>
+	/// <param name="data">Market data.</param>
+	/// <returns>Count of saved data.</returns>
+	/// <remarks>Calls async method via <see cref="AsyncHelper.Run{T}(System.Func{System.Threading.Tasks.ValueTask{T}})"/> for backward compatibility.</remarks>
+	[Obsolete("Use SaveAsync method instead.")]
+	public static int Save<TMessage>(this IMarketDataStorage<TMessage> storage, IEnumerable<TMessage> data)
+		where TMessage : Message
+	{
+		if (storage is null)
+			throw new ArgumentNullException(nameof(storage));
+
+		return AsyncHelper.Run(() => storage.SaveAsync(data, default));
+	}
+
+	/// <summary>
+	/// Synchronous wrapper for <see cref="IMarketDataStorage{TMessage}.DeleteAsync(IEnumerable{TMessage}, CancellationToken)"/>.
+	/// </summary>
+	/// <typeparam name="TMessage">Market data type.</typeparam>
+	/// <param name="storage">Market data storage.</param>
+	/// <param name="data">Market data to be deleted.</param>
+	/// <remarks>Calls async method via <see cref="AsyncHelper.Run{T}(System.Func{System.Threading.Tasks.ValueTask{T}})"/> for backward compatibility.</remarks>
+	[Obsolete("Use DeleteAsync method instead.")]
+	public static void Delete<TMessage>(this IMarketDataStorage<TMessage> storage, IEnumerable<TMessage> data)
+		where TMessage : Message
+	{
+		if (storage is null)
+			throw new ArgumentNullException(nameof(storage));
+
+		AsyncHelper.Run(() => storage.DeleteAsync(data, default));
+	}
+
+	/// <summary>
+	/// Synchronous wrapper for <see cref="IMarketDataStorage{TMessage}.LoadAsync(DateTime, CancellationToken)"/>.
+	/// </summary>
+	/// <typeparam name="TMessage">Market data type.</typeparam>
+	/// <param name="storage">Market data storage.</param>
+	/// <param name="date">Date, for which data shall be loaded.</param>
+	/// <returns>Data. If there is no data, the empty set will be returned.</returns>
+	/// <remarks>Calls async method via <see cref="AsyncHelper.Run{T}(System.Func{System.Threading.Tasks.ValueTask{T}})"/> for backward compatibility.</remarks>
+	public static IEnumerable<TMessage> Load<TMessage>(this IMarketDataStorage<TMessage> storage, DateTime date)
+		where TMessage : Message
+	{
+		if (storage is null)
+			throw new ArgumentNullException(nameof(storage));
+
+		return AsyncHelper.Run(() => storage.LoadAsync(date, default).ToArrayAsync2(default));
 	}
 }

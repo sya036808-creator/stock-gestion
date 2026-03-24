@@ -211,15 +211,17 @@ public partial class Connector : BaseLogReceiver, IConnector
 	}
 
 	/// <inheritdoc />
-	public Security LookupById(SecurityId id) => SecurityStorage.LookupById(id);
+	public ValueTask<Security> LookupByIdAsync(SecurityId id, CancellationToken cancellationToken)
+		=> SecurityStorage.LookupByIdAsync(id, cancellationToken);
 
-	IEnumerable<Security> ISecurityProvider.Lookup(SecurityLookupMessage criteria) => SecurityStorage.Lookup(criteria);
+	IAsyncEnumerable<Security> ISecurityProvider.LookupAsync(SecurityLookupMessage criteria, CancellationToken cancellationToken)
+		=> SecurityStorage.LookupAsync(criteria, cancellationToken);
 
-	SecurityMessage ISecurityMessageProvider.LookupMessageById(SecurityId id)
-		=> SecurityStorage.LookupMessageById(id);
+	ValueTask<SecurityMessage> ISecurityMessageProvider.LookupMessageByIdAsync(SecurityId id, CancellationToken cancellationToken)
+		=> SecurityStorage.LookupMessageByIdAsync(id, cancellationToken);
 
-	IEnumerable<SecurityMessage> ISecurityMessageProvider.LookupMessages(SecurityLookupMessage criteria)
-		=> SecurityStorage.LookupMessages(criteria);
+	IAsyncEnumerable<SecurityMessage> ISecurityMessageProvider.LookupMessagesAsync(SecurityLookupMessage criteria, CancellationToken cancellationToken)
+		=> SecurityStorage.LookupMessagesAsync(criteria, cancellationToken);
 
 	/// <inheritdoc />
 	public virtual IEnumerable<Portfolio> Portfolios => _existingPortfolios.Cache;
@@ -324,7 +326,7 @@ public partial class Connector : BaseLogReceiver, IConnector
 	}
 
 	/// <summary>
-	/// Increment periodically <see cref="MarketTimeChangedInterval"/> value of <see cref="ILogSource.CurrentTime"/>.
+	/// Increment periodically <see cref="MarketTimeChangedInterval"/> value of <see cref="ILogSource.CurrentTimeUtc"/>.
 	/// </summary>
 	public bool TimeChange { get; set; } = true;
 
@@ -665,7 +667,7 @@ public partial class Connector : BaseLogReceiver, IConnector
 		{
 			Order = order,
 			Error = error,
-			ServerTime = CurrentTime,
+			ServerTime = CurrentTimeUtc,
 			TransactionId = originalTransactionId,
 		};
 
@@ -747,9 +749,9 @@ public partial class Connector : BaseLogReceiver, IConnector
 		//order.Connector = this;
 
 		//if (order.Security is ContinuousSecurity)
-		//	order.Security = ((ContinuousSecurity)order.Security).GetSecurity(CurrentTime);
+		//	order.Security = ((ContinuousSecurity)order.Security).GetSecurity(CurrentTimeUtc);
 
-		order.LocalTime = CurrentTime;
+		order.LocalTime = CurrentTimeUtc;
 		order.ApplyNewState(OrderStates.Pending, this);
 
 		_entityCache.AddOrderByRegistrationId(order);
@@ -865,7 +867,7 @@ public partial class Connector : BaseLogReceiver, IConnector
 		SendInMessage(msg);
 	}
 
-	private DateTimeOffset _prevTime;
+	private DateTime _prevTime;
 
 	private void ProcessTimeInterval(Message message)
 	{

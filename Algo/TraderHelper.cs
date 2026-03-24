@@ -5,6 +5,7 @@ using System.IO.Compression;
 using Ecng.Compilation;
 using Ecng.Compilation.Expressions;
 using Ecng.IO;
+using Ecng.Linq;
 
 using Nito.AsyncEx;
 
@@ -120,7 +121,7 @@ public static partial class TraderHelper
 	/// <param name="board">Board info.</param>
 	/// <param name="time">The passed time to be checked.</param>
 	/// <returns><see langword="true" />, if time is traded, otherwise, not traded.</returns>
-	public static bool IsTradeTime(this ExchangeBoard board, DateTimeOffset time)
+	public static bool IsTradeTime(this ExchangeBoard board, DateTime time)
 	{
 		return board.ToMessage().IsTradeTime(time, out _, out _);
 	}
@@ -133,7 +134,7 @@ public static partial class TraderHelper
 	/// <param name="isWorkingDay"><see langword="true" />, if the date is traded, otherwise, is not traded.</param>
 	/// <param name="period">Current working time period.</param>
 	/// <returns><see langword="true" />, if time is traded, otherwise, not traded.</returns>
-	public static bool IsTradeTime(this ExchangeBoard board, DateTimeOffset time, out bool? isWorkingDay, out WorkingTimePeriod period)
+	public static bool IsTradeTime(this ExchangeBoard board, DateTime time, out bool? isWorkingDay, out WorkingTimePeriod period)
 	{
 		return board.ToMessage().IsTradeTime(time, out isWorkingDay, out period);
 	}
@@ -464,7 +465,7 @@ public static partial class TraderHelper
 		var orderDescription = order.ToString();
 		var additionalInfo = getAdditionalInfo == null ? string.Empty : getAdditionalInfo();
 
-		receiver.AddLog(new LogMessage(receiver, receiver.CurrentTime, type, () => "{0}: {1} {2}".Put(operation, orderDescription, additionalInfo)));
+		receiver.AddLog(new LogMessage(receiver, receiver.CurrentTimeUtc, type, () => "{0}: {1} {2}".Put(operation, orderDescription, additionalInfo)));
 	}
 
 	/// <summary>
@@ -528,11 +529,20 @@ public static partial class TraderHelper
 	/// <param name="provider">The provider of information about instruments.</param>
 	/// <returns>All available instruments.</returns>
 	public static IEnumerable<Security> LookupAll(this ISecurityProvider provider)
+		=> AsyncHelper.Run(() => LookupAllAsync(provider, default).ToArrayAsync2(default));
+
+	/// <summary>
+	/// Get all available instruments.
+	/// </summary>
+	/// <param name="provider">The provider of information about instruments.</param>
+	/// <param name="cancellationToken"><see cref="CancellationToken"/></param>
+	/// <returns>All available instruments.</returns>
+	public static IAsyncEnumerable<Security> LookupAllAsync(this ISecurityProvider provider, CancellationToken cancellationToken)
 	{
 		if (provider == null)
 			throw new ArgumentNullException(nameof(provider));
 
-		return provider.Lookup(Extensions.LookupAllCriteriaMessage);
+		return provider.LookupAsync(Extensions.LookupAllCriteriaMessage, cancellationToken);
 	}
 
 	/// <summary>
@@ -653,12 +663,13 @@ public static partial class TraderHelper
 	/// To delete all instruments.
 	/// </summary>
 	/// <param name="storage">Securities meta info storage.</param>
-	public static void DeleteAll(this ISecurityStorage storage)
+	/// <param name="cancellationToken"><see cref="CancellationToken"/></param>
+	public static ValueTask DeleteAllAsync(this ISecurityStorage storage, CancellationToken cancellationToken)
 	{
 		if (storage is null)
 			throw new ArgumentNullException(nameof(storage));
 
-		storage.DeleteBy(Extensions.LookupAllCriteriaMessage);
+		return storage.DeleteByAsync(Extensions.LookupAllCriteriaMessage, cancellationToken);
 	}
 
 	/// <summary>
@@ -709,7 +720,7 @@ public static partial class TraderHelper
 	/// <returns>Found instance.</returns>
 	public static Security GetAllSecurity(this ISecurityProvider provider)
 	{
-		return provider.LookupById(default);
+		return provider.LookupById(default(SecurityId));
 	}
 
 	/// <summary>
@@ -1278,7 +1289,7 @@ public static partial class TraderHelper
 	/// <param name="buildField">Extra info for the <see cref="MarketDataMessage.BuildFrom"/>.</param>
 	/// <param name="secType"><see cref="SecurityMessage.SecurityType"/>.</param>
 	/// <returns>Downloaded candles.</returns>
-	public static void DownloadCandles(this IMessageAdapter adapter, Action<TimeFrameCandleMessage> receiver, TimeSpan timeout, SecurityId securityId, TimeSpan timeFrame, DateTimeOffset from, DateTimeOffset to, long? count = null, Level1Fields? buildField = null, SecurityTypes? secType = default)
+	public static void DownloadCandles(this IMessageAdapter adapter, Action<TimeFrameCandleMessage> receiver, TimeSpan timeout, SecurityId securityId, TimeSpan timeFrame, DateTime from, DateTime to, long? count = null, Level1Fields? buildField = null, SecurityTypes? secType = default)
 	{
 		var mdMsg = new MarketDataMessage
 		{

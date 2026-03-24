@@ -23,7 +23,7 @@ public class ReportTests : BaseTestClass
 				Id = i + 1,
 				TransactionId = 1000 + i,
 				Side = i % 2 == 0 ? Sides.Buy : Sides.Sell,
-				Time = DateTimeOffset.UtcNow.AddMinutes(-i),
+				Time = DateTime.UtcNow.AddMinutes(-i),
 				Price = 100 + i,
 				State = OrderStates.Active,
 				Balance = 10 - i,
@@ -48,7 +48,7 @@ public class ReportTests : BaseTestClass
 					TradeId = 2000 + i,
 					TradePrice = 100 + i,
 					TradeVolume = 1,
-					ServerTime = DateTimeOffset.UtcNow.AddMinutes(-i),
+					ServerTime = DateTime.UtcNow.AddMinutes(-i),
 					SecurityId = strategy.Security.ToSecurityId(),
 				},
 				Slippage = 0.1m * i,
@@ -90,7 +90,11 @@ public class ReportTests : BaseTestClass
 		stream.Flush();
 		stream.Position = 0;
 
-		var content = await new StreamReader(stream, leaveOpen: true).ReadToEndAsync(token);
+		var content = await new StreamReader(stream, leaveOpen: true).ReadToEndAsync(
+#if NET7_0_OR_GREATER
+token
+#endif
+			);
 		content.IsEmptyOrWhiteSpace().AssertFalse();
 	}
 }

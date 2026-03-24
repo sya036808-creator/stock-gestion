@@ -1,5 +1,7 @@
 namespace StockSharp.Algo.Storages.Csv;
 
+using Ecng.Linq;
+
 /// <summary>
 /// The CSV storage of trading objects.
 /// </summary>
@@ -116,42 +118,77 @@ public class CsvEntityRegistry : IEntityRegistry
 
 		private Security GetById(SecurityId id) => ((IStorageSecurityList)this).ReadById(id);
 
-		Security ISecurityProvider.LookupById(SecurityId id) => GetById(id);
+		ValueTask<Security> ISecurityProvider.LookupByIdAsync(SecurityId id, CancellationToken cancellationToken) => new(GetById(id));
 
-		IEnumerable<Security> ISecurityProvider.Lookup(SecurityLookupMessage criteria)
+		IAsyncEnumerable<Security> ISecurityProvider.LookupAsync(SecurityLookupMessage criteria, CancellationToken cancellationToken)
 		{
+			Security[] arr;
+
 			var secId = criteria.SecurityId;
 
 			if (secId == default || secId.BoardCode.IsEmpty())
 			{
 				lock (SyncRoot)
-					return this.Filter(criteria);
+					arr = [.. this.Filter(criteria)];
+			}
+			else
+			{
+				var security = GetById(secId);
+				arr = security == null ? [] : [security];
 			}
 
-			var security = GetById(secId);
-			return security == null ? [] : [security];
+			return arr.ToAsyncEnumerable2(cancellationToken);
 		}
 
-		SecurityMessage ISecurityMessageProvider.LookupMessageById(SecurityId id)
-			=> GetById(id)?.ToMessage();
+		ValueTask<SecurityMessage> ISecurityMessageProvider.LookupMessageByIdAsync(SecurityId id, CancellationToken cancellationToken)
+			=> new(GetById(id)?.ToMessage());
 
-		IEnumerable<SecurityMessage> ISecurityMessageProvider.LookupMessages(SecurityLookupMessage criteria)
-			=> ((ISecurityProvider)this).Lookup(criteria).Select(s => s.ToMessage());
-
-		void ISecurityStorage.Delete(Security security)
+		async IAsyncEnumerable<SecurityMessage> ISecurityMessageProvider.LookupMessagesAsync(SecurityLookupMessage criteria, [EnumeratorCancellation]CancellationToken cancellationToken)
 		{
+			await foreach (var item in ((ISecurityProvider)this).LookupAsync(criteria, cancellationToken).WithEnforcedCancellation(cancellationToken))
+				yield return item.ToMessage();
+		}
+
+
+		ValueTask ISecurityStorage.SaveAsync(Security security, bool forced, CancellationToken cancellationToken)
+		{
+			if (security is null)
+				throw new ArgumentNullException(nameof(security));
+
+			cancellationToken.ThrowIfCancellationRequested();
+			Save(security, forced);
+			return default;
+		}
+
+		ValueTask ISecurityStorage.DeleteAsync(Security security, CancellationToken cancellationToken)
+		{
+			if (security is null)
+				throw new ArgumentNullException(nameof(security));
+
+			cancellationToken.ThrowIfCancellationRequested();
 			Remove(security);
+			return default;
 		}
 
-		void ISecurityStorage.DeleteBy(SecurityLookupMessage criteria)
+		ValueTask ISecurityStorage.DeleteByAsync(SecurityLookupMessage criteria, CancellationToken cancellationToken)
 		{
+			if (criteria is null)
+				throw new ArgumentNullException(nameof(criteria));
+
+			cancellationToken.ThrowIfCancellationRequested();
 			this.Filter(criteria).ForEach(s => Remove(s));
+			return default;
 		}
 
-		void ISecurityStorage.DeleteRange(IEnumerable<Security> securities)
+		ValueTask ISecurityStorage.DeleteRangeAsync(IEnumerable<Security> securities, CancellationToken cancellationToken)
 		{
+			if (securities is null)
+				throw new ArgumentNullException(nameof(securities));
+
+			cancellationToken.ThrowIfCancellationRequested();
 			RemoveRange(securities);
 			OnRemovedRange(securities);
+			return default;
 		}
 
 		#endregion

@@ -1,5 +1,7 @@
 namespace StockSharp.Algo.Storages;
 
+using Ecng.Linq;
+
 /// <summary>
 /// The interface for access to the storage of information on instruments.
 /// </summary>
@@ -15,25 +17,33 @@ public interface ISecurityStorage : ISecurityProvider
 	/// </summary>
 	/// <param name="security">Security.</param>
 	/// <param name="forced">Forced update.</param>
-	void Save(Security security, bool forced);
+	/// <param name="cancellationToken">Cancellation token.</param>
+	/// <returns>Operation task.</returns>
+	ValueTask SaveAsync(Security security, bool forced, CancellationToken cancellationToken);
 
 	/// <summary>
 	/// Delete security.
 	/// </summary>
 	/// <param name="security">Security.</param>
-	void Delete(Security security);
+	/// <param name="cancellationToken">Cancellation token.</param>
+	/// <returns>Operation task.</returns>
+	ValueTask DeleteAsync(Security security, CancellationToken cancellationToken);
 
 	/// <summary>
 	/// Delete securities.
 	/// </summary>
 	/// <param name="securities">Securities.</param>
-	void DeleteRange(IEnumerable<Security> securities);
+	/// <param name="cancellationToken">Cancellation token.</param>
+	/// <returns>Operation task.</returns>
+	ValueTask DeleteRangeAsync(IEnumerable<Security> securities, CancellationToken cancellationToken);
 
 	/// <summary>
 	/// To delete instruments by the criterion.
 	/// </summary>
 	/// <param name="criteria">The criterion.</param>
-	void DeleteBy(SecurityLookupMessage criteria);
+	/// <param name="cancellationToken">Cancellation token.</param>
+	/// <returns>Operation task.</returns>
+	ValueTask DeleteByAsync(SecurityLookupMessage criteria, CancellationToken cancellationToken);
 }
 
 /// <summary>
@@ -75,23 +85,30 @@ public class InMemorySecurityStorage : ISecurityStorage
 	public event Action Cleared;
 
 	/// <inheritdoc />
-	public void Delete(Security security)
+	public ValueTask DeleteAsync(Security security, CancellationToken cancellationToken)
 	{
 		if (security is null)
 			throw new ArgumentNullException(nameof(security));
 
+		cancellationToken.ThrowIfCancellationRequested();
+
 		if (_inner.Remove(security.ToSecurityId()))
 			Removed?.Invoke([security]);
+
+		return default;
 	}
 
 	/// <inheritdoc />
-	public void DeleteBy(SecurityLookupMessage criteria)
+	public ValueTask DeleteByAsync(SecurityLookupMessage criteria, CancellationToken cancellationToken)
 	{
+		if (criteria is null)
+			throw new ArgumentNullException(nameof(criteria));
+
 		if (criteria.IsLookupAll())
 		{
 			_inner.Clear();
 			Cleared?.Invoke();
-			return;
+			return default;
 		}
 
 		Security[] toDelete;
@@ -104,11 +121,13 @@ public class InMemorySecurityStorage : ISecurityStorage
 				_inner.Remove(security.ToSecurityId());
 		}
 
+		cancellationToken.ThrowIfCancellationRequested();
 		Removed?.Invoke(toDelete);
+		return default;
 	}
 
 	/// <inheritdoc />
-	public void DeleteRange(IEnumerable<Security> securities)
+	public ValueTask DeleteRangeAsync(IEnumerable<Security> securities, CancellationToken cancellationToken)
 	{
 		if (securities is null)
 			throw new ArgumentNullException(nameof(securities));
@@ -128,30 +147,39 @@ public class InMemorySecurityStorage : ISecurityStorage
 			}
 		}
 
+		cancellationToken.ThrowIfCancellationRequested();
 		Removed?.Invoke(toDelete);
+		return default;
 	}
 
 	/// <inheritdoc />
-	public IEnumerable<Security> Lookup(SecurityLookupMessage criteria)
-		=> _inner.SyncGet(d => d.Values.Filter(criteria).ToArray()).Concat(_underlying.Lookup(criteria)).Distinct();
+	public IAsyncEnumerable<Security> LookupAsync(SecurityLookupMessage criteria, CancellationToken cancellationToken)
+		=> _inner.SyncGet(d => d.Values.Filter(criteria).ToArray()).Concat(_underlying.Lookup(criteria)).Distinct().ToAsyncEnumerable2(cancellationToken);
 
 	/// <inheritdoc />
-	public Security LookupById(SecurityId id)
-		=> _inner.TryGetValue(id) ?? _underlying.LookupById(id);
+	public ValueTask<Security> LookupByIdAsync(SecurityId id, CancellationToken cancellationToken)
+		=> new(_inner.TryGetValue(id) ?? _underlying.LookupById(id));
 
-	SecurityMessage ISecurityMessageProvider.LookupMessageById(SecurityId id)
-		=> LookupById(id)?.ToMessage();
+	async ValueTask<SecurityMessage> ISecurityMessageProvider.LookupMessageByIdAsync(SecurityId id, CancellationToken cancellationToken)
+		=> (await LookupByIdAsync(id, cancellationToken))?.ToMessage();
 
-	IEnumerable<SecurityMessage> ISecurityMessageProvider.LookupMessages(SecurityLookupMessage criteria)
-		=> Lookup(criteria).Select(s => s.ToMessage());
+	async IAsyncEnumerable<SecurityMessage> ISecurityMessageProvider.LookupMessagesAsync(SecurityLookupMessage criteria, [EnumeratorCancellation]CancellationToken cancellationToken)
+	{
+		await foreach (var s in LookupAsync(criteria, cancellationToken).WithEnforcedCancellation(cancellationToken))
+			yield return s.ToMessage();
+	}
 
 	/// <inheritdoc />
-	public void Save(Security security, bool forced)
+	public ValueTask SaveAsync(Security security, bool forced, CancellationToken cancellationToken)
 	{
 		if (security is null)
 			throw new ArgumentNullException(nameof(security));
 
+		cancellationToken.ThrowIfCancellationRequested();
+
 		if (_inner.TryAdd2(security.ToSecurityId(), security))
 			Added?.Invoke([security]);
+
+		return default;
 	}
 }

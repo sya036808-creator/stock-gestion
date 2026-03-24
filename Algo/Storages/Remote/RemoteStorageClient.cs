@@ -1,7 +1,5 @@
 namespace StockSharp.Algo.Storages.Remote;
 
-using System.Runtime.CompilerServices;
-
 /// <summary>
 /// The client for access to the history server.
 /// </summary>
@@ -92,7 +90,12 @@ public class RemoteStorageClient : Disposable
 		if (securityProvider is null)
 			throw new ArgumentNullException(nameof(securityProvider));
 
-		var existingIds = securityProvider.LookupAll().Select(s => s.Id.ToSecurityId()).ToSet();
+		var existingIds = new HashSet<SecurityId>();
+
+		await foreach (var s in securityProvider.LookupAllAsync(cancellationToken).WithEnforcedCancellation(cancellationToken))
+		{
+			existingIds.Add(s.Id.ToSecurityId());
+		}
 
 		if (criteria.SecurityId != default || criteria.SecurityIds.Length > 0)
 		{
@@ -344,7 +347,7 @@ public class RemoteStorageClient : Disposable
 		{
 			try
 			{
-				await _connector.ConnectAsync(token).ConfigureAwait(false);
+				await _connector.ConnectAsync(token).NoWait();
 			}
 			catch (OperationCanceledException)
 			{
@@ -360,7 +363,7 @@ public class RemoteStorageClient : Disposable
 
 		try
 		{
-			await foreach (var msg in _connector.SubscribeAsync<Message>(subscription, token))
+			await foreach (var msg in _connector.SubscribeAsync<Message>(subscription, token).WithEnforcedCancellation(cancellationToken))
 			{
 				if (msg is SubscriptionFinishedMessage finishedMsg)
 				{

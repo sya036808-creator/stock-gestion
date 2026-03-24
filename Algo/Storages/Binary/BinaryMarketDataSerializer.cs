@@ -48,7 +48,7 @@ abstract class BinaryMetaInfo : MetaInfo
 	protected BinaryMetaInfo(DateTime date)
 		: base(date)
 	{
-		LocalOffset = DateTimeOffset.Now.Offset;
+		LocalOffset = default/*DateTimeOffset.Now.Offset*/;
 
 		FirstLocalTime = LastLocalTime = DateTime.UtcNow;
 	}
@@ -478,12 +478,9 @@ abstract class BinaryMarketDataSerializer<TData, TMetaInfo> : IMarketDataSeriali
 	{
 		var typedInfo = (TMetaInfo)metaInfo;
 		CheckVersion(typedInfo, "Save");
-		//var temp = new MemoryStream { Capacity = DataSize * data.Count() * 2 };
 
-		using (var writer = new BitArrayWriter(stream))
-			OnSave(writer, data, typedInfo);
-
-		//return stream.To<byte[]>();
+		using var writer = new BitArrayWriter(stream);
+		OnSave(writer, data, typedInfo);
 	}
 
 	public IEnumerable<TData> Deserialize(Stream stream, IMarketDataMetaInfo metaInfo)
@@ -491,13 +488,7 @@ abstract class BinaryMarketDataSerializer<TData, TMetaInfo> : IMarketDataSeriali
 		var typedInfo = (TMetaInfo)metaInfo;
 		CheckVersion(typedInfo, "Load");
 
-		var data = new MemoryStream();
-		stream.CopyTo(data);
-		stream.Dispose();
-
-		data.Position = 0;
-
-		return new SimpleEnumerable<TData>(() => new MarketDataEnumerator(this, new BitArrayReader(data), typedInfo));
+		return new SimpleEnumerable<TData>(() => new MarketDataEnumerator(this, new BitArrayReader(stream), typedInfo));
 	}
 
 	protected abstract void OnSave(BitArrayWriter writer, IEnumerable<TData> data, TMetaInfo metaInfo);
@@ -510,7 +501,7 @@ abstract class BinaryMarketDataSerializer<TData, TMetaInfo> : IMarketDataSeriali
 		metaInfo.LastItemLocalOffset = lastLocalOffset;
 	}
 
-	protected static DateTimeOffset ReadItemLocalTime(BitArrayReader reader, TMetaInfo metaInfo, bool isTickPrecision)
+	protected static DateTime ReadItemLocalTime(BitArrayReader reader, TMetaInfo metaInfo, bool isTickPrecision)
 	{
 		var prevTsTime = metaInfo.FirstItemLocalTime;
 		var lastOffset = metaInfo.FirstItemLocalOffset;

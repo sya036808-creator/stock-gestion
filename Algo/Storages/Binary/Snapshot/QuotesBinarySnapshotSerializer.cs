@@ -125,7 +125,13 @@ public class QuotesBinarySnapshotSerializer : ISnapshotSerializer<SecurityId, Qu
 
 		using var handle = new GCHandle<byte[]>(buffer);
 
-		var ptr = handle.CreatePointer();
+		var ptr =
+#if NET10_0_OR_GREATER
+			new SafePointer(GCHandle<byte[]>.ToIntPtr(handle), buffer.Length)
+#else
+			handle.CreatePointer()
+#endif
+		;
 
 		var snapshot = ptr.ToStruct<QuotesSnapshot>(true);
 
@@ -147,8 +153,8 @@ public class QuotesBinarySnapshotSerializer : ISnapshotSerializer<SecurityId, Qu
 		return new QuoteChangeMessage
 		{
 			SecurityId = snapshot.SecurityId.ToSecurityId(),
-			ServerTime = snapshot.LastChangeServerTime.To<DateTimeOffset>(),
-			LocalTime = snapshot.LastChangeLocalTime.To<DateTimeOffset>(),
+			ServerTime = snapshot.LastChangeServerTime.To<DateTime>(),
+			LocalTime = snapshot.LastChangeLocalTime.To<DateTime>(),
 			Bids = bids,
 			Asks = asks,
 			BuildFrom = snapshot.BuildFrom,

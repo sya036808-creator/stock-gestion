@@ -3,12 +3,12 @@ namespace StockSharp.Algo.Storages;
 using Ecng.Reflection;
 
 class TradeStorage(SecurityId securityId, IMarketDataStorageDrive drive, IMarketDataSerializer<ExecutionMessage> serializer)
-	: MarketDataStorage<ExecutionMessage, DateTimeOffset>(securityId, DataType.Ticks, trade => trade.SecurityId, trade => trade.ServerTime.StorageTruncate(serializer.TimePrecision), serializer, drive, m => true)
+	: MarketDataStorage<ExecutionMessage, DateTime>(securityId, DataType.Ticks, trade => trade.SecurityId, trade => trade.ServerTime.StorageTruncate(serializer.TimePrecision), serializer, drive, m => true)
 {
 	protected override IEnumerable<ExecutionMessage> FilterNewData(IEnumerable<ExecutionMessage> data, IMarketDataMetaInfo metaInfo)
 	{
 		var prevId = (long?)metaInfo.LastId ?? 0;
-		var prevTime = metaInfo.LastTime.ApplyUtc();
+		var prevTime = metaInfo.LastTime.UtcKind();
 
 		foreach (var msg in data)
 		{
@@ -21,7 +21,7 @@ class TradeStorage(SecurityId securityId, IMarketDataStorageDrive drive, IMarket
 			}
 			else if (msg.ServerTime == prevTime)
 			{
-				// если разные сделки имеют одинаковое время
+				// РµСЃР»Рё СЂР°Р·РЅС‹Рµ СЃРґРµР»РєРё РёРјРµСЋС‚ РѕРґРёРЅР°РєРѕРІРѕРµ РІСЂРµРјСЏ
 				if (prevId != 0 && msg.TradeId != null && msg.TradeId != prevId)
 				{
 					prevId = msg.TradeId ?? 0;
@@ -35,7 +35,7 @@ class TradeStorage(SecurityId securityId, IMarketDataStorageDrive drive, IMarket
 }
 
 class MarketDepthStorage(SecurityId securityId, IMarketDataStorageDrive drive, IMarketDataSerializer<QuoteChangeMessage> serializer)
-	: MarketDataStorage<QuoteChangeMessage, DateTimeOffset>(securityId, DataType.MarketDepth, depth => depth.SecurityId, depth => depth.ServerTime.StorageTruncate(serializer.TimePrecision), serializer, drive, m => true)
+	: MarketDataStorage<QuoteChangeMessage, DateTime>(securityId, DataType.MarketDepth, depth => depth.SecurityId, depth => depth.ServerTime.StorageTruncate(serializer.TimePrecision), serializer, drive, m => true)
 {
 }
 
@@ -58,7 +58,7 @@ class OrderLogStorage(SecurityId securityId, IMarketDataStorageDrive drive, IMar
 }
 
 class CandleStorage<TCandleMessage> :
-	MarketDataStorage<TCandleMessage, DateTimeOffset>,
+	MarketDataStorage<TCandleMessage, DateTime>,
 	IMarketDataStorage<CandleMessage>
 	where TCandleMessage : CandleMessage, new()
 {
@@ -95,14 +95,14 @@ class CandleStorage<TCandleMessage> :
 
 	protected override IEnumerable<TCandleMessage> FilterNewData(IEnumerable<TCandleMessage> data, IMarketDataMetaInfo metaInfo)
 	{
-		var lastTime = metaInfo.LastTime.ApplyUtc();
+		var lastTime = metaInfo.LastTime.UtcKind();
 
 		foreach (var msg in data)
 		{
 			if (msg.State == CandleStates.Active)
 				continue;
 
-			var time = GetTruncatedTime(msg).ApplyUtc();
+			var time = GetTruncatedTime(msg).UtcKind();
 
 			if ((msg is TimeFrameCandleMessage && time <= lastTime) || time < lastTime)
 				continue;
@@ -112,31 +112,25 @@ class CandleStorage<TCandleMessage> :
 		}
 	}
 
-	IEnumerable<CandleMessage> IMarketDataStorage<CandleMessage>.Load(DateTime date)
-	{
-		return Load(date);
-	}
+	IAsyncEnumerable<CandleMessage> IMarketDataStorage<CandleMessage>.LoadAsync(DateTime date, CancellationToken cancellationToken)
+		=> LoadAsync(date, cancellationToken);
 
 	IMarketDataSerializer<CandleMessage> IMarketDataStorage<CandleMessage>.Serializer => _serializer;
 
-	int IMarketDataStorage<CandleMessage>.Save(IEnumerable<CandleMessage> data)
-	{
-		return Save(data.Cast<TCandleMessage>());
-	}
+	ValueTask<int> IMarketDataStorage<CandleMessage>.SaveAsync(IEnumerable<CandleMessage> data, CancellationToken cancellationToken)
+		=> SaveAsync(data.Cast<TCandleMessage>(), cancellationToken);
 
-	void IMarketDataStorage<CandleMessage>.Delete(IEnumerable<CandleMessage> data)
-	{
-		Delete(data.Cast<TCandleMessage>());
-	}
+	ValueTask IMarketDataStorage<CandleMessage>.DeleteAsync(IEnumerable<CandleMessage> data, CancellationToken cancellationToken)
+		=> DeleteAsync(data.Cast<TCandleMessage>(), cancellationToken);
 }
 
 class Level1Storage(SecurityId securityId, IMarketDataStorageDrive drive, IMarketDataSerializer<Level1ChangeMessage> serializer)
-	: MarketDataStorage<Level1ChangeMessage, DateTimeOffset>(securityId, DataType.Level1, value => value.SecurityId, value => value.ServerTime.StorageTruncate(serializer.TimePrecision), serializer, drive, m => m.HasChanges())
+	: MarketDataStorage<Level1ChangeMessage, DateTime>(securityId, DataType.Level1, value => value.SecurityId, value => value.ServerTime.StorageTruncate(serializer.TimePrecision), serializer, drive, m => m.HasChanges())
 {
 }
 
 class PositionChangeStorage(SecurityId securityId, IMarketDataStorageDrive drive, IMarketDataSerializer<PositionChangeMessage> serializer)
-	: MarketDataStorage<PositionChangeMessage, DateTimeOffset>(securityId, DataType.PositionChanges, value => value.SecurityId, value => value.ServerTime.StorageTruncate(serializer.TimePrecision), serializer, drive, m => m.HasChanges())
+	: MarketDataStorage<PositionChangeMessage, DateTime>(securityId, DataType.PositionChanges, value => value.SecurityId, value => value.ServerTime.StorageTruncate(serializer.TimePrecision), serializer, drive, m => m.HasChanges())
 {
 }
 

@@ -1,12 +1,13 @@
 namespace StockSharp.Algo.Testing;
 
+using Ecng.Linq;
+
 /// <summary>
 /// The adapter, receiving messages form the storage <see cref="IStorageRegistry"/>.
 /// </summary>
 public class HistoryMessageAdapter : MessageAdapter
 {
 	private readonly Dictionary<(SecurityId secId, DataType dataType), (MarketDataGenerator generator, long transId)> _generators = [];
-	private readonly Dictionary<(SecurityId secId, DataType dataType), Func<DateTimeOffset, IEnumerable<Message>>> _historySources = [];
 
 	private readonly List<Tuple<IMarketDataStorage, long>> _actions = [];
 	private readonly SyncObject _moveNextSyncRoot = new();
@@ -93,24 +94,23 @@ public class HistoryMessageAdapter : MessageAdapter
 	{
 		SecurityProvider = securityProvider;
 
-		StartDate = DateTimeOffset.MinValue;
-		StopDate = DateTimeOffset.MaxValue;
+		StartDate = DateTime.MinValue;
+		StopDate = DateTime.MaxValue;
 
 		this.AddMarketDataSupport();
 		this.AddSupportedMessage(MessageTypes.EmulationState, null);
-		this.AddSupportedMessage(ExtendedMessageTypes.HistorySource, true);
 		this.AddSupportedMessage(ExtendedMessageTypes.Generator, true);
 	}
 
 	/// <summary>
 	/// Date in history for starting the paper trading.
 	/// </summary>
-	public DateTimeOffset StartDate { get; set; }
+	public DateTime StartDate { get; set; }
 
 	/// <summary>
 	/// Date in history to stop the paper trading (date is included).
 	/// </summary>
-	public DateTimeOffset StopDate { get; set; }
+	public DateTime StopDate { get; set; }
 
 	/// <summary>
 	/// Check loading dates are they tradable.
@@ -142,10 +142,10 @@ public class HistoryMessageAdapter : MessageAdapter
 		return OrderLogMarketDepthBuilders[securityId];
 	}
 
-	private DateTimeOffset _currentTime;
+	private DateTime _currentTime;
 
 	/// <inheritdoc />
-	public override DateTimeOffset CurrentTime => _currentTime;
+	public override DateTime CurrentTimeUtc => _currentTime;
 
 	/// <inheritdoc />
 	public override bool UseOutChannel => false;
@@ -163,7 +163,7 @@ public class HistoryMessageAdapter : MessageAdapter
 	private readonly Dictionary<SecurityId, HashSet<DataType>> _supportedMarketDataTypes = [];
 
 	/// <inheritdoc />
-	public override IEnumerable<DataType> GetSupportedMarketDataTypes(SecurityId securityId, DateTimeOffset? from, DateTimeOffset? to)
+	public override IEnumerable<DataType> GetSupportedMarketDataTypes(SecurityId securityId, DateTime? from, DateTime? to)
 	{
 		return _supportedMarketDataTypes.SafeAdd(securityId, key =>
 		{
@@ -175,7 +175,6 @@ public class HistoryMessageAdapter : MessageAdapter
 			var dataTypes = new HashSet<DataType>();
 			
 			dataTypes.AddRange(drive.GetAvailableDataTypes(securityId, StorageFormat));
-			dataTypes.AddRange(_historySources.Select(s => s.Key.dataType));
 			dataTypes.AddRange(_generators.Select(t => t.Key.dataType));
 
 			return dataTypes;
@@ -200,7 +199,6 @@ public class HistoryMessageAdapter : MessageAdapter
 			case MessageTypes.Reset:
 			{
 				_generators.Clear();
-				_historySources.Clear();
 
 				_currentTime = default;
 				_basketStorage.InnerStorages.Clear();
@@ -262,20 +260,6 @@ public class HistoryMessageAdapter : MessageAdapter
 				ProcessMarketDataMessage((MarketDataMessage)message);
 				break;
 
-			case ExtendedMessageTypes.HistorySource:
-			{
-				var sourceMsg = (HistorySourceMessage)message;
-
-				var key = (sourceMsg.SecurityId, sourceMsg.DataType2);
-
-				if (sourceMsg.IsSubscribe)
-					_historySources[key] = sourceMsg.GetMessages;
-				else
-					_historySources.Remove(key);
-
-				break;
-			}
-
 			case MessageTypes.EmulationState:
 			{
 				var stateMsg = (EmulationStateMessage)message;
@@ -285,7 +269,7 @@ public class HistoryMessageAdapter : MessageAdapter
 					case ChannelStates.Starting:
 					{
 						if (!_isStarted)
-							Start(stateMsg.StartDate == default ? StartDate : stateMsg.StartDate, stateMsg.StopDate == default ? StopDate : stateMsg.StopDate);
+							Start(stateMsg.StartDate == default ? StartDate : stateMsg.StartDate, stateMsg.StopDate == default ? StopDate : stateMsg.StopDate, _cancellationToken?.Token ?? default);
 
 						break;
 					}
@@ -375,14 +359,6 @@ public class HistoryMessageAdapter : MessageAdapter
 			return;
 		}
 
-		Func<DateTimeOffset, IEnumerable<Message>> GetHistorySource()
-		{
-			Func<DateTimeOffset, IEnumerable<Message>> GetHistorySource2(SecurityId s)
-				=> _historySources.TryGetValue((s, dataType));
-
-			return GetHistorySource2(securityId) ?? GetHistorySource2(default);
-		}
-
 		bool HasGenerator(DataType dt) => _generators.ContainsKey((securityId, dt));
 
 		Exception error = null;
@@ -393,26 +369,7 @@ public class HistoryMessageAdapter : MessageAdapter
 			{
 				if (!HasGenerator(dataType))
 				{
-					var historySource = GetHistorySource();
-
-					if (historySource == null)
-					{
-						AddStorage(StorageRegistry.GetLevel1MessageStorage(securityId, Drive, StorageFormat), transId);
-
-						//AddStorage(new InMemoryMarketDataStorage<ClearingMessage>(security, null, date => new[]
-						//{
-						//	new ClearingMessage
-						//	{
-						//		LocalTime = date.Date + security.Board.ExpiryTime,
-						//		SecurityId = securityId,
-						//		ClearMarketDepth = true
-						//	}
-						//}), message.TransactionId);
-					}
-					else
-					{
-						AddStorage(new InMemoryMarketDataStorage<Level1ChangeMessage>(securityId, null, historySource), transId);
-					}
+					AddStorage(StorageRegistry.GetLevel1MessageStorage(securityId, Drive, StorageFormat), transId);
 				}
 			}
 			else
@@ -427,12 +384,7 @@ public class HistoryMessageAdapter : MessageAdapter
 			{
 				if (!HasGenerator(dataType))
 				{
-					var historySource = GetHistorySource();
-
-					AddStorage(historySource == null
-						? StorageRegistry.GetQuoteMessageStorage(securityId, Drive, StorageFormat, message.DoNotBuildOrderBookIncrement)
-						: new InMemoryMarketDataStorage<QuoteChangeMessage>(securityId, null, historySource),
-						transId);
+					AddStorage(StorageRegistry.GetQuoteMessageStorage(securityId, Drive, StorageFormat, message.DoNotBuildOrderBookIncrement), transId);
 				}
 			}
 			else
@@ -444,12 +396,7 @@ public class HistoryMessageAdapter : MessageAdapter
 			{
 				if (!HasGenerator(dataType))
 				{
-					var historySource = GetHistorySource();
-
-					AddStorage(historySource == null
-						? StorageRegistry.GetTickMessageStorage(securityId, Drive, StorageFormat)
-						: new InMemoryMarketDataStorage<ExecutionMessage>(securityId, null, historySource),
-						transId);
+					AddStorage(StorageRegistry.GetTickMessageStorage(securityId, Drive, StorageFormat), transId);
 				}
 			}
 			else
@@ -461,12 +408,7 @@ public class HistoryMessageAdapter : MessageAdapter
 			{
 				if (!HasGenerator(dataType))
 				{
-					var historySource = GetHistorySource();
-
-					AddStorage(historySource == null
-						? StorageRegistry.GetOrderLogMessageStorage(securityId, Drive, StorageFormat)
-						: new InMemoryMarketDataStorage<ExecutionMessage>(securityId, null, historySource),
-						transId);
+					AddStorage(StorageRegistry.GetOrderLogMessageStorage(securityId, Drive, StorageFormat), transId);
 				}
 			}
 			else
@@ -482,12 +424,7 @@ public class HistoryMessageAdapter : MessageAdapter
 					return;
 				}
 
-				var historySource = GetHistorySource();
-
-				AddStorage(historySource == null
-						? StorageRegistry.GetCandleMessageStorage(securityId, dataType, Drive, StorageFormat)
-						: new InMemoryMarketDataStorage<CandleMessage>(securityId, dataType.Arg, historySource, dataType.MessageType),
-					transId);
+				AddStorage(StorageRegistry.GetCandleMessageStorage(securityId, dataType, Drive, StorageFormat), transId);
 			}
 			else
 				RemoveStorage(originId);
@@ -510,114 +447,108 @@ public class HistoryMessageAdapter : MessageAdapter
 		.Distinct()
 		.Select(b => b.ToMessage())];
 
-	/// <summary>
-	/// Start data loading.
-	/// </summary>
-	/// <param name="startDateTime">Datetime in history for starting the paper trading.</param>
-	/// <param name="stopDateTime">Datetime in history to stop the paper trading (date is included).</param>
-	private void Start(DateTimeOffset startDateTime, DateTimeOffset stopDateTime)
+	private void Start(DateTime startDateTime, DateTime stopDateTime, CancellationToken cancellationToken)
 	{
 		_isStarted = true;
 
-		_cancellationToken = new CancellationTokenSource();
+		_cancellationToken = new();
 
-		ThreadingHelper
-			.ThreadInvariant(() =>
+		_ = Task.Run(async () =>
+		{
+			await Task.Yield();
+
+			try
 			{
-				try
+				var messageTypes = new[] { MessageTypes.Time/*, ExtendedMessageTypes.Clearing*/ };
+
+				BoardMessage[] boards = null;
+
+				while (!IsDisposed && !cancellationToken.IsCancellationRequested)
 				{
-					var messageTypes = new[] { MessageTypes.Time/*, ExtendedMessageTypes.Clearing*/ };
-					var token = _cancellationToken.Token;
+					_syncRoot.WaitSignal();
 
-					BoardMessage[] boards = null;
+					_isChanged = false;
 
-					while (!IsDisposed && !token.IsCancellationRequested)
+					_moveNextSyncRoot.PulseSignal();
+
+					foreach (var action in _actions.CopyAndClear())
 					{
-						_syncRoot.WaitSignal();
+						var storage = action.Item1;
+						var subscriptionId = action.Item2;
 
-						_isChanged = false;
+						if (storage != null)
+							_basketStorage.InnerStorages.Add(storage, subscriptionId);
+						else
+							_basketStorage.InnerStorages.Remove(subscriptionId);
+					}
 
-						_moveNextSyncRoot.PulseSignal();
+					boards ??= CheckTradableDates ? GetBoard() : [];
 
-						foreach (var action in _actions.CopyAndClear())
+					var currentTime = _currentTime == default ? startDateTime : _currentTime;
+
+					var loadDateInUtc = currentTime.Date;
+					var stopDateInUtc = stopDateTime.Date;
+
+					var checkDates = CheckTradableDates && boards.Length > 0;
+
+					while (loadDateInUtc <= stopDateInUtc && !_isChanged && !cancellationToken.IsCancellationRequested)
+					{
+						if (!checkDates || boards.Any(b => b.IsTradeDate(currentTime, true)))
 						{
-							var storage = action.Item1;
-							var subscriptionId = action.Item2;
+							LogInfo("Loading {0}", loadDateInUtc);
 
-							if (storage != null)
-								_basketStorage.InnerStorages.Add(storage, subscriptionId);
-							else
-								_basketStorage.InnerStorages.Remove(subscriptionId);
-						}
+							IAsyncEnumerable<Message> messages;
+							bool noData;
 
-						boards ??= CheckTradableDates ? GetBoard() : [];
-
-						var currentTime = _currentTime == default ? startDateTime : _currentTime;
-
-						var loadDateInUtc = currentTime.UtcDateTime.Date;
-						var stopDateInUtc = stopDateTime.UtcDateTime.Date;
-
-						var checkDates = CheckTradableDates && boards.Length > 0;
-
-						while (loadDateInUtc <= stopDateInUtc && !_isChanged && !token.IsCancellationRequested)
-						{
-							if (!checkDates || boards.Any(b => b.IsTradeDate(currentTime, true)))
+							if (AdapterCache is not null)
 							{
-								LogInfo("Loading {0}", loadDateInUtc);
+								messages = AdapterCache.GetMessagesAsync(default, default, loadDateInUtc, _basketStorage.LoadAsync, cancellationToken);
+								noData = await messages.FirstOrDefaultAsync2(cancellationToken) is null;
+							}
+							else
+							{
+								var enu = _basketStorage.LoadAsync(loadDateInUtc, cancellationToken);
 
-								IEnumerable<Message> messages;
-								bool noData;
+								// storage for the specified date contains only time messages and clearing events
+								noData = !enu.DataTypes.Except(messageTypes).Any();
 
-								if (AdapterCache is not null)
-								{
-									messages = AdapterCache.GetMessages(default, default, loadDateInUtc, _basketStorage.Load);
-									noData = messages.IsEmpty();
-								}
-								else
-								{
-									var enu = _basketStorage.Load(loadDateInUtc);
-
-									// storage for the specified date contains only time messages and clearing events
-									noData = !enu.DataTypes.Except(messageTypes).Any();
-
-									messages = enu;
-								}
-
-								if (noData)
-									EnqueueMessages(startDateTime, stopDateTime, currentTime, GetSimpleTimeLine(boards, currentTime, MarketTimeChangedInterval), token);
-								else
-									EnqueueMessages(startDateTime, stopDateTime, currentTime, messages, token);
+								messages = enu;
 							}
 
-							loadDateInUtc += TimeSpan.FromDays(1);
+							if (noData)
+								await EnqueueMessages(startDateTime, stopDateTime, currentTime, GetSimpleTimeLine(boards, currentTime, MarketTimeChangedInterval).ToAsyncEnumerable2(cancellationToken));
+							else
+								await EnqueueMessages(startDateTime, stopDateTime, currentTime, messages);
 						}
 
-						if (!_isChanged)
+						loadDateInUtc += TimeSpan.FromDays(1);
+					}
+
+					if (!_isChanged)
+					{
+						SendOutMessage(new EmulationStateMessage
 						{
-							SendOutMessage(new EmulationStateMessage
-							{
-								LocalTime = stopDateTime,
-								State = ChannelStates.Stopping,
-							});
+							LocalTime = stopDateTime,
+							State = ChannelStates.Stopping,
+						});
 
-							break;
-						}
+						break;
 					}
 				}
-				catch (Exception ex)
-				{
+			}
+			catch (Exception ex)
+			{
+				if (!cancellationToken.IsCancellationRequested)
 					SendOutMessage(ex.ToErrorMessage());
 
-					SendOutMessage(new EmulationStateMessage
-					{
-						LocalTime = stopDateTime,
-						State = ChannelStates.Stopping,
-						Error = ex,
-					});
-				}
-			})
-			.Name(Name)
-			.Launch();
+				SendOutMessage(new EmulationStateMessage
+				{
+					LocalTime = stopDateTime,
+					State = ChannelStates.Stopping,
+					Error = ex,
+				});
+			}
+		}, cancellationToken);
 	}
 
 	/// <summary>
@@ -629,11 +560,11 @@ public class HistoryMessageAdapter : MessageAdapter
 		_syncRoot.PulseSignal();
 	}
 
-	private void EnqueueMessages(DateTimeOffset fromTime, DateTimeOffset toTime, DateTimeOffset curTime, IEnumerable<Message> messages, CancellationToken token)
+	private async ValueTask EnqueueMessages(DateTime fromTime, DateTime toTime, DateTime curTime, IAsyncEnumerable<Message> messages)
 	{
-		foreach (var msg in messages)
+		await foreach (var msg in messages)
 		{
-			if (_isChanged || token.IsCancellationRequested)
+			if (_isChanged)
 				break;
 
 			var msgServerTime = ((IServerTimeMessage)msg).ServerTime;
@@ -657,7 +588,7 @@ public class HistoryMessageAdapter : MessageAdapter
 		}
 	}
 
-	private static IEnumerable<(BoardMessage, Range<TimeSpan>)> GetOrderedRanges(BoardMessage[] boards, DateTimeOffset date)
+	private static IEnumerable<(BoardMessage, Range<TimeSpan>)> GetOrderedRanges(BoardMessage[] boards, DateTime date)
 	{
 		if (boards is null)
 			throw new ArgumentNullException(nameof(boards));
@@ -666,7 +597,7 @@ public class HistoryMessageAdapter : MessageAdapter
 			.Where(b => b.IsTradeDate(date, true))
 			.SelectMany(board =>
 			{
-				var period = board.WorkingTime.GetPeriod(date.ToLocalTime(board.TimeZone));
+				var period = board.WorkingTime.GetPeriod(date);
 
 				return period == null || period.Times.Count == 0
 					       ? [(board, new Range<TimeSpan>(TimeSpan.Zero, TimeHelper.LessOneDay))]
@@ -709,7 +640,7 @@ public class HistoryMessageAdapter : MessageAdapter
 	}
 
 	/*
-	private IEnumerable<TimeMessage> GetTimeLine(BoardMessage[] boards, DateTimeOffset date, TimeSpan interval)
+	private IEnumerable<TimeMessage> GetTimeLine(BoardMessage[] boards, DateTime date, TimeSpan interval)
 	{
 		var ranges = GetOrderedRanges(boards, date);
 		var lastTime = TimeSpan.Zero;
@@ -735,7 +666,7 @@ public class HistoryMessageAdapter : MessageAdapter
 	}
 	*/
 
-	private IEnumerable<TimeMessage> GetSimpleTimeLine(BoardMessage[] boards, DateTimeOffset date, TimeSpan interval)
+	private IEnumerable<TimeMessage> GetSimpleTimeLine(BoardMessage[] boards, DateTime date, TimeSpan interval)
 	{
 		var ranges = GetOrderedRanges(boards, date);
 		var lastTime = TimeSpan.Zero;
@@ -759,12 +690,12 @@ public class HistoryMessageAdapter : MessageAdapter
 		}
 	}
 
-	private static DateTimeOffset GetTime(DateTimeOffset date, TimeSpan timeOfDay)
+	private static DateTime GetTime(DateTime date, TimeSpan timeOfDay)
 	{
-		return (date.Date + timeOfDay).ApplyTimeZone(date.Offset);
+		return date.Date + timeOfDay;
 	}
 
-	private IEnumerable<TimeMessage> GetPostTradeTimeMessages(DateTimeOffset date, TimeSpan lastTime, TimeSpan interval)
+	private IEnumerable<TimeMessage> GetPostTradeTimeMessages(DateTime date, TimeSpan lastTime, TimeSpan interval)
 	{
 		for (var i = 0; i < PostTradeMarketTimeChangedCount; i++)
 		{
